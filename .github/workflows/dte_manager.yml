@@ -1,0 +1,62 @@
+name: 21 DTE Position Manager
+
+on:
+  schedule:
+    # Mon-Fri once daily inside regular US market hours year-round:
+    # 10:15 AM EST / 11:15 AM EDT (dte_manager.py skips NYSE holidays automatically)
+    - cron: "15 15 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dte_trigger:
+        description: "Alert on spreads at or below this DTE (use 60 for dry-run test)"
+        type: string
+        required: true
+        default: "21"
+      use_sandbox:
+        description: "Use paperTrade Sandbox ('true' = paperTrade, 'false' = LIVE)"
+        type: choice
+        required: true
+        default: "true"
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dte-manager
+  cancel-in-progress: false
+
+jobs:
+  manage-21dte:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run 21 DTE close/roll manager
+        env:
+          PYTHONUNBUFFERED: "1"
+          WEBULL_APP_KEY: ${{ secrets.WEBULL_APP_KEY }}
+          WEBULL_APP_SECRET: ${{ secrets.WEBULL_APP_SECRET }}
+          WEBULL_ACCOUNT_ID: ${{ secrets.WEBULL_ACCOUNT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
+          DTE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && inputs.dte_trigger || '21' }}
+          USE_SANDBOX: ${{ github.event_name == 'workflow_dispatch' && inputs.use_sandbox || vars.USE_SANDBOX || 'true' }}
+        run: python dte_manager.py
