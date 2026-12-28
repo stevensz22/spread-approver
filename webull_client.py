@@ -493,4 +493,319 @@ def fetch_vertical_positions(client: TradeClient, account_id: str) -> list[dict]
         if flat_leg:
             flat_groups[(flat_leg["symbol"], flat_leg["expire_date"])].append(flat_leg)
 
-    for (symbol, exp_
+    for (symbol, exp_str), group in flat_groups.items():
+        shorts = sorted([g for g in group if g["qty"] < 0], key=lambda x: x["strike"], reverse=True)
+        longs = sorted([g for g in group if g["qty"] > 0], key=lambda x: x["strike"], reverse=True)
+        used_longs = set()
+
+        for s in shorts:
+            s_qty = abs(s["qty"])
+            for idx, l in enumerate(longs):
+                if idx in used_longs:
+                    continue
+                if l["strike"] < s["strike"] and l["qty"] == s_qty:
+                    used_longs.add(idx)
+                    width = round(s["strike"] - l["strike"], 2)
+                    raw_diff = max(0.0, s["cost_price"] - l["cost_price"])
+                    entry_credit = normalize_option_price(raw_diff, width)
+                    max_risk = max(0.0, (width - entry_credit) * 100 * s_qty)
+                    verticals.append({
+                        "symbol": symbol,
+                        "expire_date": exp_str,
+                        "short_strike": s["strike"],
+                        "long_strike": l["strike"],
+                        "width": width,
+                        "entry_credit": entry_credit,
+                        "qty": s_qty,
+                        "max_risk": round(max_risk, 2),
+                    })
+                    break
+
+    _enrich_missing_entry_credits(client, account_id, verticals)
+    return verticals
+
+
+def fetch_pending_opening_verticals(client: TradeClient, account_id: str) -> list[dict]:
+    """Returns working SELL_TO_OPEN vertical orders (remaining unfilled qty only)."""
+    open_res = api_get_open_orders(client, account_id)
+    if open_res.status_code != 200:
+        return []
+
+    orders = extract_list(open_res.json(), ("orders", "items", "data"))
+    pending = []
+
+    for o in orders:
+        if str(o.get("status", "")).upper() in TERMINAL_ORDER_STATUSES:
+            continue
+        if not is_opening_vertical_order(o):
+            continue
+        legs = o.get("legs") or []
+        if len(legs) != 2 or any(not _is_put_leg(l) for l in legs):
+            continue
+        strikes = [_get_leg_strike(l) for l in legs]
+        if any(s is None for s in strikes):
+            continue
+
+        total_qty = _get_order_total_qty(o)
+        filled_qty = abs(int(float(o.get("filled_quantity") or 0)))
+        rem_qty = max(0, total_qty - filled_qty)
+        if rem_qty == 0:
+            continue
+
+        strikes.sort()
+        long_strike, short_strike = strikes[0], strikes[1]
+        width = round(short_strike - long_strike, 2)
+        if width <= 0:
+            continue
+        symbol = (o.get("symbol") or legs[0].get("symbol") or "").upper()
+        credit = normalize_option_price(o.get("limit_price"), width)
+        max_risk = max(0.0, (width - credit) * 100 * rem_qty)
+
+        pending.append({
+            "symbol": symbol,
+            "expire_date": _norm_exp(legs[0].get("option_expire_date")),
+            "short_strike": short_strike,
+            "long_strike": long_strike,
+            "width": width,
+            "entry_credit": credit,
+            "qty": rem_qty,
+            "max_risk": round(max_risk, 2),
+        })
+
+    return pending
+
+
+def get_portfolio_summary(client: TradeClient, account_id: str) -> dict:
+    positions = fetch_vertical_positions(client, account_id)
+    pending = fetch_pending_opening_verticals(client, account_id)
+    combined = positions + pending
+
+    open_spreads = len(combined)
+    correlated_count = sum(1 for p in combined if p["symbol"] in EQUITY_INDEX_BUCKET)
+    current_max_risk = round(sum(p["max_risk"] for p in combined), 2)
+    bp_limit = round(get_account_equity() * MAX_BP_ALLOCATION, 2)
+
+    return {
+        "positions": positions,
+        "pending_entries": pending,
+        "open_spreads": open_spreads,
+        "max_open_spreads": MAX_OPEN_SPREADS,
+        "correlated_count": correlated_count,
+        "max_correlated": MAX_CORRELATED_INDEX_SPREADS,
+        "current_max_risk": current_max_risk,
+        "bp_limit": bp_limit,
+    }
+
+
+def check_portfolio_guardrails(
+    client: TradeClient,
+    account_id: str,
+    new_symbol: str,
+    expire_date: str,
+    short_strike: float,
+    long_strike: float,
+    credit: float,
+    qty: int = 1,
+) -> dict:
+    """Blocks exact duplicates, >50% buying power, >6 spreads, or >2 correlated index spreads."""
+    validate_risk_caps(short_strike, long_strike, credit, qty)
+    summary = get_portfolio_summary(client, account_id)
+    sym_u = new_symbol.upper()
+    exp_norm = _norm_exp(expire_date)
+    s_k, l_k = round(short_strike, 2), round(long_strike, 2)
+
+    for existing in summary["positions"] + summary["pending_entries"]:
+        if (
+            existing["symbol"] == sym_u
+            and _norm_exp(existing["expire_date"]) == exp_norm
+            and round(existing["short_strike"], 2) == s_k
+            and round(existing["long_strike"], 2) == l_k
+        ):
+            raise ValueError(
+                f"Blocked: {sym_u} {exp_norm} {fmt_strike(s_k)}P/{fmt_strike(l_k)}P "
+                f"is already open or pending (duplicate protection)."
+            )
+
+    new_risk = max(0.0, ((short_strike - long_strike) - credit) * 100 * qty)
+    projected_risk = round(summary["current_max_risk"] + new_risk, 2)
+
+    if summary["open_spreads"] + 1 > MAX_OPEN_SPREADS:
+        raise ValueError(
+            f"Blocked: already at {summary['open_spreads']}/{MAX_OPEN_SPREADS} open + pending spreads."
+        )
+    if (
+        sym_u in EQUITY_INDEX_BUCKET
+        and summary["correlated_count"] + 1 > MAX_CORRELATED_INDEX_SPREADS
+    ):
+        raise ValueError(
+            f"Blocked: already holding {summary['correlated_count']}/{MAX_CORRELATED_INDEX_SPREADS} "
+            f"correlated index spreads ({', '.join(sorted(EQUITY_INDEX_BUCKET))})."
+        )
+    if projected_risk > summary["bp_limit"]:
+        raise ValueError(
+            f"Blocked: projected max risk ${projected_risk:.0f} exceeds "
+            f"50% account cap (${summary['bp_limit']:.0f})."
+        )
+
+    summary["projected_risk"] = projected_risk
+    return summary
+
+
+def validate_risk_caps(
+    short_strike: float, long_strike: float, credit: float, qty: int
+) -> None:
+    if qty < 1 or qty > MAX_CONTRACTS:
+        raise ValueError(f"Quantity {qty} exceeds hard cap ({MAX_CONTRACTS}).")
+    if short_strike <= long_strike:
+        raise ValueError("Short put strike must be higher than long put strike.")
+    width = round(short_strike - long_strike, 2)
+    if credit <= 0 or credit >= width:
+        raise ValueError(f"Credit ${credit:.2f} must be between $0.01 and spread width ${width:.2f}.")
+    max_loss = (width - credit) * 100 * qty
+    if max_loss > MAX_SINGLE_ORDER_LOSS:
+        raise ValueError(
+            f"Max loss ${max_loss:.2f} exceeds single-order cap (${MAX_SINGLE_ORDER_LOSS:.2f})."
+        )
+
+
+def build_put_credit_spread_order(
+    symbol: str,
+    expire_date: str,
+    short_strike: float,
+    long_strike: float,
+    limit_price: float,
+    qty: int = 1,
+    is_closing: bool = False,
+    tif: str | None = None,
+) -> dict:
+    """Builds a Webull VERTICAL put credit spread order (open, GTC close, or DAY close)."""
+    sym = symbol.upper()
+    exp_norm = _norm_exp(expire_date)
+    if limit_price <= 0:
+        raise ValueError("Limit price must be greater than $0.00.")
+
+    if not is_closing:
+        validate_risk_caps(short_strike, long_strike, limit_price, qty)
+        short_side, long_side = "SELL", "BUY"
+        order_side, intent = "SELL", "SELL_TO_OPEN"
+        final_tif = tif or "DAY"
+    else:
+        short_side, long_side = "BUY", "SELL"
+        order_side, intent = "BUY", "BUY_TO_CLOSE"
+        final_tif = tif or "GTC"
+
+    return {
+        "client_order_id": uuid.uuid4().hex[:32],
+        "combo_type": "NORMAL",
+        "option_strategy": "VERTICAL",
+        "instrument_type": "OPTION",
+        "market": "US",
+        "symbol": sym,
+        "order_type": "LIMIT",
+        "limit_price": f"{round(limit_price, 2):.2f}",
+        "quantity": str(qty),
+        "side": order_side,
+        "position_intent": intent,
+        "time_in_force": final_tif,
+        "entrust_type": "QTY",
+        "legs": [
+            {
+                "side": short_side,
+                "quantity": str(qty),
+                "symbol": sym,
+                "strike_price": f"{short_strike:.2f}",
+                "option_expire_date": exp_norm,
+                "instrument_type": "OPTION",
+                "option_type": "PUT",
+                "market": "US",
+            },
+            {
+                "side": long_side,
+                "quantity": str(qty),
+                "symbol": sym,
+                "strike_price": f"{long_strike:.2f}",
+                "option_expire_date": exp_norm,
+                "instrument_type": "OPTION",
+                "option_type": "PUT",
+                "market": "US",
+            },
+        ],
+    }
+
+
+def cancel_matching_gtc_orders(
+    client: TradeClient,
+    account_id: str,
+    symbol: str,
+    expire_date: str,
+    short_strike: float,
+    long_strike: float,
+    wait_seconds: int = 8,
+) -> dict:
+    """Cancels matching resting close orders, waits for confirmation, and flags filled or still-pending orders."""
+    open_res = api_get_open_orders(client, account_id)
+    if open_res.status_code != 200:
+        return {"canceled": [], "still_pending": [], "already_filled": False}
+
+    orders = extract_list(open_res.json(), ("orders", "items", "data"))
+    requested_ids = []
+
+    for o in orders:
+        if not order_covers_spread_close(o, symbol, expire_date, short_strike, long_strike):
+            continue
+        cid = o.get("client_order_id")
+        if cid:
+            api_cancel_option(client, account_id, cid)
+            requested_ids.append(cid)
+
+    if not requested_ids:
+        return {"canceled": [], "still_pending": [], "already_filled": False}
+
+    confirmed_done = set()
+    already_filled = False
+    deadline = time.time() + wait_seconds
+
+    while time.time() < deadline:
+        pending_check = [cid for cid in requested_ids if cid not in confirmed_done]
+        if not pending_check:
+            break
+        time.sleep(1.5)
+        for cid in pending_check:
+            try:
+                d_res = api_get_order_detail(client, account_id, cid)
+            except Exception:
+                continue
+            if d_res.status_code != 200:
+                continue
+            detail = unwrap_order_detail(d_res.json())
+            status = str(detail.get("status", "")).upper()
+            if status == "FILLED":
+                already_filled = True
+                confirmed_done.add(cid)
+            elif status in ("CANCELLED", "CANCELED", "EXPIRED", "REJECTED", "FAILED"):
+                confirmed_done.add(cid)
+
+    still_pending = [cid for cid in requested_ids if cid not in confirmed_done]
+    return {
+        "canceled": sorted(confirmed_done),
+        "still_pending": still_pending,
+        "already_filled": already_filled,
+    }
+
+
+def send_telegram_text(text: str, reply_markup: dict | None = None) -> None:
+    token = env_str("TELEGRAM_BOT_TOKEN")
+    chat_id = env_str("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return
+
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
+    resp = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json=payload,
+        timeout=15,
+    )
+    resp.raise_for_status()
