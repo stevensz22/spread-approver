@@ -1,0 +1,75 @@
+name: Scan Spreads & Alert Telegram
+
+on:
+  schedule:
+    # Runs Mon-Fri inside regular US market hours in both EST and EDT:
+    # 9:45 AM / 11:30 AM / 1:30 PM / 2:45 PM EST (10:45 AM / 12:30 PM / 2:30 PM / 3:45 PM EDT)
+    - cron: "45 14 * * 1-5"
+    - cron: "30 16 * * 1-5"
+    - cron: "30 18 * * 1-5"
+    - cron: "45 19 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      red_day_only:
+        description: "Only alert on red-day pullbacks (set 'false' for testing)"
+        type: choice
+        required: true
+        default: "true"
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scan-and-alert
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Get current ET date for daily dedupe cache
+        id: et_date
+        run: echo "today=$(TZ=America/New_York date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore today's sent alerts cache
+        uses: actions/cache/restore@v6
+        with:
+          path: sent_alerts.json
+          key: sent-alerts-${{ steps.et_date.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sent-alerts-${{ steps.et_date.outputs.today }}-
+
+      - name: Scan spreads and send Telegram alerts
+        env:
+          PYTHONUNBUFFERED: "1"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
+          RED_DAY_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.red_day_only || 'true' }}
+        run: python notify_telegram.py
+
+      - name: Save updated sent alerts cache
+        if: always() && hashFiles('sent_alerts.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: sent_alerts.json
+          key: sent-alerts-${{ steps.et_date.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}
