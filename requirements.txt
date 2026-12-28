@@ -1,0 +1,9 @@
+webull-openapi-python-sdk
+streamlit>=1.50.0
+pandas
+numpy
+scipy
+yfinance
+requests
+python-dotenv
+tzdata
