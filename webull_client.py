@@ -68,28 +68,60 @@ def _get_order_total_qty(order: dict) -> int:
         return 1
 
 
+def _flatten_order_wrapper(item: dict) -> dict:
+    """Flattens Webull OpenAPI v3 nested order payloads (where details live inside item['orders'][0])."""
+    if not isinstance(item, dict):
+        return item
+
+    nested_list = item.get("orders")
+    if isinstance(nested_list, list) and nested_list and isinstance(nested_list[0], dict):
+        nested = nested_list[0]
+        merged = {**item, **nested}
+        if not merged.get("client_order_id"):
+            merged["client_order_id"] = item.get("client_order_id")
+        if not merged.get("order_id"):
+            merged["order_id"] = item.get("order_id")
+        if not merged.get("combo_type"):
+            merged["combo_type"] = item.get("combo_type")
+    else:
+        merged = item
+
+    # Backfill symbol from legs[0] if missing at top level (common on multi-leg options)
+    legs = merged.get("legs")
+    if not merged.get("symbol") and isinstance(legs, list) and legs and isinstance(legs[0], dict):
+        leg_sym = legs[0].get("symbol") or legs[0].get("underlying_symbol")
+        if leg_sym:
+            merged = {**merged, "symbol": leg_sym}
+
+    return merged
+
+
 def extract_list(raw, keys: tuple[str, ...] = ("orders", "positions", "items", "data", "accounts")) -> list:
+    items = []
     if isinstance(raw, list):
-        return raw
-    if isinstance(raw, dict):
+        items = raw
+    elif isinstance(raw, dict):
         for k in keys:
             val = raw.get(k)
             if isinstance(val, list):
-                return val
-    return []
+                items = val
+                break
+    return [_flatten_order_wrapper(i) if isinstance(i, dict) else i for i in items]
 
 
 def unwrap_order_detail(raw) -> dict:
     if isinstance(raw, list):
-        return raw[0] if raw and isinstance(raw[0], dict) else {}
+        return _flatten_order_wrapper(raw[0]) if raw and isinstance(raw[0], dict) else {}
     if isinstance(raw, dict):
-        for k in ("orders", "items", "data"):
+        if isinstance(raw.get("orders"), list) and raw["orders"] and isinstance(raw["orders"][0], dict):
+            return _flatten_order_wrapper(raw)
+        for k in ("items", "data"):
             val = raw.get(k)
             if isinstance(val, list) and val and isinstance(val[0], dict):
-                return val[0]
-            if isinstance(val, dict) and ("status" in val or "client_order_id" in val):
-                return val
-        return raw
+                return _flatten_order_wrapper(val[0])
+            if isinstance(val, dict) and ("status" in val or "client_order_id" in val or "orders" in val):
+                return _flatten_order_wrapper(val)
+        return _flatten_order_wrapper(raw)
     return {}
 
 
